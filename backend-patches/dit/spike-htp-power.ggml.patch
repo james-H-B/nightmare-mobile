@@ -1,0 +1,80 @@
+diff --git a/src/ggml-hexagon/htp/main.c b/src/ggml-hexagon/htp/main.c
+--- a/src/ggml-hexagon/htp/main.c
++++ b/src/ggml-hexagon/htp/main.c
+@@ -325,6 +325,23 @@
+         return AEE_EBADPARM;
+     }
+ 
++    // power spike: bits 8+ of n_hmx carry the requested NPU power mode (0 = unchanged burst)
++    uint32_t nm_pm = n_hmx >> 8;
++    n_hmx &= 0xFF;
++    if (nm_pm > 7) nm_pm = 0;
++    // { min corner, max/target corner, HMX corner }, table from llama.cpp PR 30423
++    static const uint32_t nm_pw[8][3] = {
++        { HAP_DCVS_VCORNER_MAX,      HAP_DCVS_VCORNER_MAX,        HAP_DCVS_EXP_VCORNER_MAX     }, // 0 burst
++        { HAP_DCVS_VCORNER_SVS2,     HAP_DCVS_VCORNER_SVS2,       HAP_DCVS_EXP_VCORNER_MIN_SVS }, // 1 low_power_saver
++        { HAP_DCVS_VCORNER_SVS,      HAP_DCVS_VCORNER_SVS_PLUS,   HAP_DCVS_EXP_VCORNER_SVS     }, // 2 power_saver
++        { HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM,        HAP_DCVS_EXP_VCORNER_SVS_L2  }, // 3 high_power_saver
++        { HAP_DCVS_VCORNER_NOM,      HAP_DCVS_VCORNER_NOM_PLUS,   HAP_DCVS_EXP_VCORNER_NOM     }, // 4 low_balanced
++        { HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO,      HAP_DCVS_EXP_VCORNER_NOM_L1  }, // 5 balanced
++        { HAP_DCVS_VCORNER_TURBO,    HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_EXP_VCORNER_TUR_L2  }, // 6 high_performance
++        { HAP_DCVS_VCORNER_NOM_PLUS, HAP_DCVS_VCORNER_TURBO_PLUS, HAP_DCVS_EXP_VCORNER_TUR_L2  }, // 7 sustained_high_performance
++    };
++    FARF(ALWAYS, "nm power mode %u", (unsigned) nm_pm);
++
+     if (h->ctx) {
+         FARF(ERROR, "Queue already open");
+         return AEE_EITEMBUSY;
+@@ -457,15 +474,15 @@
+ 
+         request.type                              = HAP_power_set_DCVS_v3;
+         request.dcvs_v3.set_dcvs_enable           = TRUE;
+-        request.dcvs_v3.dcvs_enable               = FALSE;
+-        request.dcvs_v3.set_bus_params            = TRUE;
+-        request.dcvs_v3.bus_params.min_corner     = HAP_DCVS_VCORNER_MAX;
+-        request.dcvs_v3.bus_params.max_corner     = HAP_DCVS_VCORNER_MAX;
+-        request.dcvs_v3.bus_params.target_corner  = HAP_DCVS_VCORNER_MAX;
+-        request.dcvs_v3.set_core_params           = TRUE;
+-        request.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_MAX;
+-        request.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_MAX;
+-        request.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
++        request.dcvs_v3.dcvs_enable               = nm_pm ? TRUE : FALSE;
++        request.dcvs_v3.set_bus_params            = TRUE;
++        request.dcvs_v3.bus_params.min_corner     = nm_pw[nm_pm][0];
++        request.dcvs_v3.bus_params.max_corner     = nm_pw[nm_pm][1];
++        request.dcvs_v3.bus_params.target_corner  = nm_pw[nm_pm][1];
++        request.dcvs_v3.set_core_params           = TRUE;
++        request.dcvs_v3.core_params.min_corner    = nm_pw[nm_pm][0];
++        request.dcvs_v3.core_params.max_corner    = nm_pw[nm_pm][1];
++        request.dcvs_v3.core_params.target_corner = nm_pw[nm_pm][1];
+         request.dcvs_v3.set_sleep_disable         = TRUE;
+         request.dcvs_v3.sleep_disable             = TRUE;
+ 
+@@ -495,9 +512,9 @@
+         request.hmx_v2.set_power     = TRUE;
+         request.hmx_v2.power_up      = TRUE;
+         request.hmx_v2.set_clock     = TRUE;
+-        request.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+-        request.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+-        request.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
++        request.hmx_v2.target_corner = nm_pw[nm_pm][2];
++        request.hmx_v2.min_corner    = nm_pw[nm_pm][2];
++        request.hmx_v2.max_corner    = nm_pw[nm_pm][2];
+         request.hmx_v2.perf_mode     = HAP_CLK_PERF_HIGH;
+         FARF(ALWAYS, "Setting HMX clock\n");
+         err = HAP_power_set((void *) ctx, &request);
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -3910,7 +3910,10 @@
+     this->op_batch = new ggml_hexagon_opbatch(this, opt_opbatch, this->max_vmem);
+ 
+     // Start dspqueue/opbatch processing
+-    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_threads, opt_nhmx, this->max_vmem);
++    const char * nm_pm_env = getenv("NM_HTP_POWER"); // power spike: 0 burst (default) .. 7, see htp/main.c
++    const uint32_t nm_pm = nm_pm_env ? (uint32_t) atoi(nm_pm_env) : 0;
++    GGML_LOG_INFO("ggml-hex: NPU power mode %u\n", (unsigned) nm_pm);
++    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_threads, (uint32_t) opt_nhmx | (nm_pm << 8), this->max_vmem);
+     if (err != 0) {
+         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
+         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
